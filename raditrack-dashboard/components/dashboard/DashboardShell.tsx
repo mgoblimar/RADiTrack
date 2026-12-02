@@ -1,6 +1,6 @@
 "use client";
 
-import { manilaIsoDate, manilaNow } from "@/lib/app-time-zone";
+import { manilaNow } from "@/lib/app-time-zone";
 import { BacklogAgeList } from "@/components/common/BacklogAgeList";
 import {
   useEffect,
@@ -257,149 +257,14 @@ export function DashboardShell({
   ]);
 
   /* =========================================================
-     Instant Reactive & Server-Synced KPI Metrics
+     Server-Synced KPI Metrics
   ========================================================= */
 
-  const liveKpiMetrics = useMemo(() => {
-    if (kpiData) return kpiData;
-
-    if (isDefaultFilter) {
-      return null;
-    }
-
-    // Instant local estimate from allExamsSummary while the server result
-    // loads. It uses the same date window, so the cards never flash
-    // all-time numbers under a 7-day label.
-    const all = data.allExamsSummary;
-    // Compared as Manila calendar dates: the range is Manila's, not the device's.
-    const rangeStartIso = toIsoDate(kpiRange.start);
-    const rangeEndIso = toIsoDate(kpiRange.end);
-
-    // Window + patient category (what the per-modality breakdowns use).
-    const inWindowAndCategory = all.filter((e) => {
-      if (!kpiRange.isAllTime) {
-        const studyIso = manilaIsoDate(new Date(e.studyDate));
-        if (studyIso < rangeStartIso || studyIso > rangeEndIso) {
-          return false;
-        }
-      }
-
-      return (
-        selectedTriage === "ALL" ||
-        e.triageLevel === selectedTriage
-      );
-    });
-
-    const scoped = inWindowAndCategory.filter(
-      (e) =>
-        selectedModality === "ALL" ||
-        e.modalityCode === selectedModality,
-    );
-
-    const countByModality = (
-      rows: typeof inWindowAndCategory,
-    ): Record<string, number> => {
-      const counts: Record<string, number> = Object.fromEntries(
-        MODALITY_ORDER.map((code) => [code, 0]),
-      );
-
-      for (const row of rows) {
-        if (counts[row.modalityCode] !== undefined) {
-          counts[row.modalityCode] += 1;
-        }
-      }
-
-      return counts;
-    };
-
-    const finalized = scoped.filter(
-      (e) => e.isFinalized,
-    );
-
-    const tatValues = finalized
-      .map((e) => e.tatMinutes || 0)
-      .filter((value: number) => value > 0);
-
-    const avgMinutes =
-      tatValues.length > 0
-        ? Number(
-            (
-              tatValues.reduce(
-                (a: number, b: number) => a + b,
-                0,
-              ) / tatValues.length
-            ).toFixed(1),
-          )
-        : 0;
-
-    const avgHours = Number(
-      (avgMinutes / 60).toFixed(1),
-    );
-
-    const sortedTat = [...tatValues].sort(
-      (a, b) => a - b,
-    );
-
-    const mid = Math.floor(sortedTat.length / 2);
-
-    const medianMinutes =
-      sortedTat.length === 0
-        ? 0
-        : sortedTat.length % 2 !== 0
-          ? sortedTat[mid]
-          : (sortedTat[mid - 1] + sortedTat[mid]) / 2;
-
-    const breached = finalized.filter(
-      (e) => e.isSlaBreached,
-    ).length;
-
-    const pct =
-      finalized.length > 0
-        ? Number(
-            (
-              ((finalized.length - breached) /
-                finalized.length) *
-              100
-            ).toFixed(1),
-          )
-        : 100;
-
-    const pending = scoped.filter(
-      (e) =>
-        !e.isFinalized &&
-        e.statusCode !== "CANCELLED",
-    ).length;
-
-    return {
-      totalVolume: scoped.length,
-      finalizedCount: finalized.length,
-      pendingReadingCount: pending,
-      avgTatMinutes: avgMinutes,
-      avgTatHours: avgHours,
-      medianTatMinutes: medianMinutes,
-      pctOnTime: pct,
-      tatDeltaPercent: null,
-      volumeDeltaPercent: null,
-      volumeByModality: countByModality(inWindowAndCategory),
-      pendingByModality: countByModality(
-        inWindowAndCategory.filter(
-          (e) =>
-            !e.isFinalized &&
-            e.statusCode !== "CANCELLED",
-        ),
-      ),
-      modalityOverview: null,
-    };
-  }, [
-    data.allExamsSummary,
-    isDefaultFilter,
-    kpiRange,
-    selectedModality,
-    selectedTriage,
-    kpiData,
-  ]);
-
-  const activeMetrics = kpiData || liveKpiMetrics;
+  // Every filter except plain "All time" is computed on the server. Until its
+  // result arrives the cards show a placeholder rather than the page's
+  // all-time figures, so a window label never sits over all-time numbers.
+  const activeMetrics = kpiData;
+  const isKpiLoading = !isDefaultFilter && !kpiData;
 
   const displayVolume = activeMetrics
     ? activeMetrics.totalVolume
@@ -441,8 +306,7 @@ export function DashboardShell({
     useMemo(() => {
       return (
         kpiData?.volumeByModality ??
-        liveKpiMetrics?.volumeByModality ??
-        data?.volumeByModality ?? {
+        (isKpiLoading ? undefined : data?.volumeByModality) ?? {
           XRAY: 0,
           US: 0,
           CT: 0,
@@ -450,14 +314,13 @@ export function DashboardShell({
           MAMMO: 0,
         }
       );
-    }, [kpiData, liveKpiMetrics, data]);
+    }, [kpiData, isKpiLoading, data]);
 
   const activePendingByModality: Record<string, number> =
     useMemo(() => {
       return (
         kpiData?.pendingByModality ??
-        liveKpiMetrics?.pendingByModality ??
-        data?.pendingByModality ?? {
+        (isKpiLoading ? undefined : data?.pendingByModality) ?? {
           XRAY: 0,
           US: 0,
           CT: 0,
@@ -465,7 +328,7 @@ export function DashboardShell({
           MAMMO: 0,
         }
       );
-    }, [kpiData, liveKpiMetrics, data]);
+    }, [kpiData, isKpiLoading, data]);
 
   // Hover breakdowns list every modality (within the date range and patient
   // category), so their percentages use these totals, not the picked modality's.
@@ -523,9 +386,14 @@ export function DashboardShell({
     ? "All time"
     : kpiRange.dateRangeFormatted;
 
-  const displayVolumeForCard = displayVolume;
+  const KPI_PLACEHOLDER = "—";
 
-  const displayPendingForCard = displayPending;
+  const displayVolumeForCard = isKpiLoading ? KPI_PLACEHOLDER : displayVolume;
+
+  // Numeric: drives the card's colour; 0 while loading keeps it neutral.
+  const displayPendingForCard = isKpiLoading ? 0 : displayPending;
+
+  const pendingValueForCard = isKpiLoading ? KPI_PLACEHOLDER : displayPending;
 
   /* =========================================================
      Recent analytics and date range
@@ -788,7 +656,7 @@ export function DashboardShell({
                         </span>
 
                         <span className="text-[13px] font-extrabold text-qc-yellow">
-                          {volumeBreakdownTotal} Total
+                          {isKpiLoading ? KPI_PLACEHOLDER : volumeBreakdownTotal} Total
                         </span>
                       </div>
 
@@ -836,11 +704,11 @@ export function DashboardShell({
 
                               <div className="flex items-center gap-2.5">
                                 <span className="font-extrabold text-white">
-                                  {count}
+                                  {isKpiLoading ? KPI_PLACEHOLDER : count}
                                 </span>
 
                                 <span className="w-10 text-right text-xs text-white/70">
-                                  {pct}%
+                                  {isKpiLoading ? KPI_PLACEHOLDER : `${pct}%`}
                                 </span>
                               </div>
                             </button>
@@ -884,18 +752,20 @@ export function DashboardShell({
 
                     <div className="mt-1.5 flex items-baseline justify-center gap-1.5 transition-transform duration-300 group-hover:scale-[1.03]">
                       <span className="text-4xl font-extrabold leading-none tracking-tight text-qc-navy">
-                        {displayAvgHours}
+                        {isKpiLoading ? KPI_PLACEHOLDER : displayAvgHours}
                       </span>
 
-                      <span className="text-sm font-bold text-muted-foreground">
-                        hrs
-                      </span>
+                      {!isKpiLoading && (
+                        <span className="text-sm font-bold text-muted-foreground">
+                          hrs
+                        </span>
+                      )}
                     </div>
 
                     <p className="mt-2.5 text-[13px] text-muted-foreground">
                       Median{" "}
                       <span className="font-extrabold text-qc-navy">
-                        {displayMedianHours} hrs
+                        {isKpiLoading ? KPI_PLACEHOLDER : `${displayMedianHours} hrs`}
                       </span>
                     </p>
                   </div>
@@ -914,12 +784,12 @@ export function DashboardShell({
                     </p>
 
                     <div className="mt-1.5 text-4xl font-extrabold leading-none tracking-tight text-qc-blue transition-transform duration-300 group-hover:scale-[1.03]">
-                      {displayPctOnTime}%
+                      {isKpiLoading ? KPI_PLACEHOLDER : `${displayPctOnTime}%`}
                     </div>
 
                     <p className="mt-2.5 text-[13px] text-muted-foreground">
                       <span className="font-extrabold text-qc-navy">
-                        {displayFinalized}
+                        {isKpiLoading ? KPI_PLACEHOLDER : displayFinalized}
                       </span>{" "}
                       finalized
                     </p>
@@ -963,7 +833,7 @@ export function DashboardShell({
                           : "text-qc-blue"
                       }`}
                     >
-                      {displayPendingForCard}
+                      {pendingValueForCard}
                     </div>
 
                     <p
@@ -987,7 +857,7 @@ export function DashboardShell({
                         </span>
 
                         <span className="text-[13px] font-extrabold text-qc-orange">
-                          {pendingBreakdownTotal} Pending
+                          {isKpiLoading ? KPI_PLACEHOLDER : pendingBreakdownTotal} Pending
                         </span>
                       </div>
 
@@ -1041,7 +911,7 @@ export function DashboardShell({
                                       : "text-muted-foreground"
                                   }`}
                                 >
-                                  {count}
+                                  {isKpiLoading ? KPI_PLACEHOLDER : count}
                                 </span>
 
                                 <span className="w-10 text-right text-xs text-muted-foreground">
