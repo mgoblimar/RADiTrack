@@ -21,7 +21,7 @@ import {
 } from "@/lib/audit";
 import type { CurrentUser } from "@/lib/auth/roles";
 import { csvLine } from "@/lib/csv";
-import { backlogAgeGroup, emptyBacklogAges, isBacklogAgeKey, type BacklogAgeCounts, type BacklogAgeKey } from "@/lib/backlog-age";
+import { BACKLOG_AGE_GROUPS, backlogAgeGroup, emptyBacklogAges, isBacklogAgeKey, type BacklogAgeCounts, type BacklogAgeKey } from "@/lib/backlog-age";
 
 /** Result of an action the screen reports back to the user. */
 export interface ExamActionResult {
@@ -364,6 +364,10 @@ export interface ExaminationFilterOptions {
   searchTerm?: string;
   /** CAL-18: only exams still waiting for a report, that have waited this long since completion. */
   backlogAge?: BacklogAgeKey | "all";
+  /** 1-based page of the visible rows. */
+  page?: number;
+  /** Rows per page (default 50, capped at 200). */
+  pageSize?: number;
 }
 
 export interface FilteredExaminationItem {
@@ -390,10 +394,13 @@ export interface FilteredExaminationItem {
 }
 
 export interface FilteredExaminationsResult {
-  /** Rows for the selected status tab. */
+  /** One page of rows for the selected status tab and age group, newest study first. */
   items: FilteredExaminationItem[];
-  /** Number of rows in `items`. */
+  /** Rows matching the status tab and age group across every page. */
   totalCount: number;
+  /** The page returned (1-based) and its size. */
+  page: number;
+  pageSize: number;
   /**
    * Counts across ALL statuses for the same date/modality/category/search
    * filters, so the tab badges and KPI cards stay consistent whichever tab is
@@ -419,24 +426,33 @@ function toLocalIsoDate(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-export async function fetchFilteredExaminationsAction(
-  options: ExaminationFilterOptions
-): Promise<FilteredExaminationsResult> {
-  await requireUser();
-  const now = new Date();
-  const todayStart = new Date(now);
-  todayStart.setHours(0, 0, 0, 0);
+const EXAM_LIST_PAGE_SIZE = 50;
+const EXAM_LIST_MAX_PAGE_SIZE = 200;
+const EXAM_LIST_MAX_PAGE = 100_000;
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 
+const SIGNED: Prisma.ExaminationWhereInput = {
+  report: { is: { reportSignedAt: { not: null } } },
+};
+const UNSIGNED: Prisma.ExaminationWhereInput = {
+  OR: [{ report: { is: null } }, { report: { is: { reportSignedAt: null } } }],
+};
+
+function resolveExamDateFilter(
+  options: ExaminationFilterOptions,
+  now: Date,
+): { gte: Date; lte: Date } | undefined {
   const datePreset = options.datePreset || "all";
-  let dateFilter: { gte?: Date; lte?: Date } | undefined = undefined;
 
   if (datePreset === "today") {
     const s = new Date(now);
     s.setHours(0, 0, 0, 0);
     const e = new Date(now);
     e.setHours(23, 59, 59, 999);
-    dateFilter = { gte: s, lte: e };
-  } else if (datePreset === "week") {
+    return { gte: s, lte: e };
+  }
+  if (datePreset === "week") {
     const d = new Date(now);
     const day = d.getDay();
     const diffToMon = d.getDate() - (day === 0 ? 6 : day - 1);
@@ -446,33 +462,44 @@ export async function fetchFilteredExaminationsAction(
     const sun = new Date(mon);
     sun.setDate(mon.getDate() + 6);
     sun.setHours(23, 59, 59, 999);
-    dateFilter = { gte: mon, lte: sun };
-  } else if (datePreset === "month") {
-    const s = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-    const e = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
-    dateFilter = { gte: s, lte: e };
-  } else if (datePreset === "year") {
-    const s = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
-    const e = new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999);
-    dateFilter = { gte: s, lte: e };
-  } else if (datePreset === "custom" && options.startDate && options.endDate) {
+    return { gte: mon, lte: sun };
+  }
+  if (datePreset === "month") {
+    return {
+      gte: new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0),
+      lte: new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999),
+    };
+  }
+  if (datePreset === "year") {
+    return {
+      gte: new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0),
+      lte: new Date(now.getFullYear(), 11, 31, 23, 59, 59, 999),
+    };
+  }
+  if (datePreset === "custom" && options.startDate && options.endDate) {
     const sParts = options.startDate.split("-").map(Number);
     const eParts = options.endDate.split("-").map(Number);
-    const s = new Date(sParts[0], sParts[1] - 1, sParts[2], 0, 0, 0, 0);
-    const e = new Date(eParts[0], eParts[1] - 1, eParts[2], 23, 59, 59, 999);
-    dateFilter = { gte: s, lte: e };
+    return {
+      gte: new Date(sParts[0], sParts[1] - 1, sParts[2], 0, 0, 0, 0),
+      lte: new Date(eParts[0], eParts[1] - 1, eParts[2], 23, 59, 59, 999),
+    };
   }
+  return undefined;
+}
 
+/** Date, modality, patient category and search filters (every status, never cancelled). */
+function buildExamListWhere(
+  options: ExaminationFilterOptions,
+  now: Date,
+): Prisma.ExaminationWhereInput {
   const whereClause: Prisma.ExaminationWhereInput = {
     statusCode: { not: "CANCELLED" },
   };
 
+  const dateFilter = resolveExamDateFilter(options, now);
   if (dateFilter) {
     whereClause.studyDate = dateFilter;
   }
-
-  // The status tab is applied after counting (below), not in the query, so the
-  // summary always covers every status for the current filters.
 
   // Modality filter: supports multiple codes or "ALL"
   if (options.modalityCodes !== undefined) {
@@ -513,139 +540,215 @@ export async function fetchFilteredExaminationsAction(
     whereClause.examinationIdentifier = { contains: options.searchTerm.trim() };
   }
 
-  const exams = await prisma.examination.findMany({
-    where: whereClause,
-    include: {
-      report: true,
-      modality: { include: { slaConfigs: true } },
-    },
-    orderBy: { studyDate: "desc" },
-  });
+  return whereClause;
+}
 
-  const tatList: number[] = [];
-  let totalBreached = 0;
-  let totalOverdue = 0;
-  let totalFinalized = 0;
-  let totalBacklog = 0;
+/** Completion-time window for exams that have waited `key` long as of `now` (CAL-18 edges). */
+function backlogAgeCompletedWindow(key: BacklogAgeKey, now: Date): Prisma.DateTimeNullableFilter {
+  const index = BACKLOG_AGE_GROUPS.findIndex((group) => group.key === key);
+  const minHours = index === 0 ? 0 : BACKLOG_AGE_GROUPS[index - 1].maxHours;
+  const maxHours = BACKLOG_AGE_GROUPS[index].maxHours;
+  const window: Prisma.DateTimeNullableFilter = { not: null };
+  // A completion time in the future counts as "less than 1 day", so the first group has no upper edge.
+  if (minHours > 0) window.lte = new Date(now.getTime() - minHours * HOUR_MS);
+  if (Number.isFinite(maxHours)) window.gt = new Date(now.getTime() - maxHours * HOUR_MS);
+  return window;
+}
+
+/** Rows for the status tab and age group, on top of the shared filters. */
+function buildVisibleWhere(
+  base: Prisma.ExaminationWhereInput,
+  options: ExaminationFilterOptions,
+  now: Date,
+): Prisma.ExaminationWhereInput {
+  const and: Prisma.ExaminationWhereInput[] = [base];
+  if (options.statusType === "backlog") and.push(UNSIGNED);
+  if (options.statusType === "finalized") and.push(SIGNED);
+
+  if (isBacklogAgeKey(options.backlogAge)) {
+    and.push(UNSIGNED, {
+      examCompletedAt: backlogAgeCompletedWindow(options.backlogAge, now),
+    });
+  }
+  return { AND: and };
+}
+
+type SlaTargets = Map<string, number>;
+
+function slaKey(modalityCode: string, triageLevel: string): string {
+  return modalityCode + "|" + triageLevel;
+}
+
+/** Counts across every status for the shared filters, computed in the database. */
+async function summarizeExamList(
+  base: Prisma.ExaminationWhereInput,
+  targets: SlaTargets,
+  now: Date,
+): Promise<FilteredExaminationsResult["summary"]> {
+  const [totalCount, totalFinalized, tatStats, totalBreached, waiting] = await Promise.all([
+    prisma.examination.count({ where: base }),
+    prisma.examination.count({ where: { AND: [base, SIGNED] } }),
+    prisma.radiologyReport.aggregate({
+      where: { reportSignedAt: { not: null }, tatExamToSignMinutes: { gt: 0 }, examination: base },
+      _avg: { tatExamToSignMinutes: true },
+    }),
+    prisma.radiologyReport.count({
+      where: { reportSignedAt: { not: null }, isSlaBreached: true, examination: base },
+    }),
+    // The reading backlog is small (exams waiting for a report), so it is aged here.
+    prisma.examination.findMany({
+      where: { AND: [base, UNSIGNED, { examCompletedAt: { not: null } }] },
+      select: { examCompletedAt: true, modalityCode: true, triageLevel: true },
+    }),
+  ]);
+
   const backlogAges = emptyBacklogAges();
+  let totalOverdue = 0;
+  for (const exam of waiting) {
+    const ageMinutes = (now.getTime() - exam.examCompletedAt!.getTime()) / MINUTE_MS;
+    backlogAges[backlogAgeGroup(ageMinutes)]++;
+    const target = targets.get(slaKey(exam.modalityCode, exam.triageLevel));
+    if (target && Number(ageMinutes.toFixed(1)) > target) totalOverdue++;
+  }
 
-  const items: FilteredExaminationItem[] = exams.map((e) => {
-    const isFinalized = Boolean(e.report && e.report.reportSignedAt);
-    const targetRule = e.modality.slaConfigs.find(
-      (s) => s.triageLevel === e.triageLevel
-    );
-    const targetTat = targetRule?.targetTatMinutes ?? null;
+  const avgTatMinutes = Number((tatStats._avg.tatExamToSignMinutes ?? 0).toFixed(1));
+  return {
+    totalCount,
+    totalFinalized,
+    totalBacklog: totalCount - totalFinalized,
+    avgTatMinutes,
+    avgTatHours: Number((avgTatMinutes / 60).toFixed(1)),
+    totalBreached,
+    totalOverdue,
+    backlogAges,
+  };
+}
 
-    const targetTatHours = targetTat !== null 
-      ? Number((targetTat / 60).toFixed(2)) 
-      : null;
+const examListInclude = { report: true } satisfies Prisma.ExaminationInclude;
+type ExamListRow = Prisma.ExaminationGetPayload<{ include: typeof examListInclude }>;
 
-    let dwellMinutes: number | null = null;
-    let dwellHours: number | null = null;
-    let tatMinutes: number | null = null;
-    let tatHours: number | null = null;
-    let isBreached = false;
-    let isCarryOver = false;
-
-    if (isFinalized) {
-      totalFinalized++;
-      tatMinutes = e.report?.tatExamToSignMinutes ?? null;
-      if (tatMinutes && tatMinutes > 0) {
-        tatList.push(tatMinutes);
-        tatHours = Number((tatMinutes / 60).toFixed(1));
-      }
-      isBreached = Boolean(e.report?.isSlaBreached);
-      if (isBreached) totalBreached++;
-    } else {
-      totalBacklog++;
-      isCarryOver = new Date(e.studyDate) < todayStart;
-      if (e.examCompletedAt) {
-        dwellMinutes = Number(
-          ((now.getTime() - new Date(e.examCompletedAt).getTime()) / (1000 * 60)).toFixed(1)
-        );
-        dwellHours = Number((dwellMinutes / 60).toFixed(1));
-        backlogAges[backlogAgeGroup(now.getTime() / 60_000 - new Date(e.examCompletedAt).getTime() / 60_000)]++;
-        if (targetTat && dwellMinutes > targetTat) {
-          isBreached = true;
-          totalOverdue++;
-        }
-      }
-    }
-
-    return {
-      examId: e.examId,
-      identifier: e.examinationIdentifier,
-      modalityCode: e.modalityCode,
-      triageLevel: e.triageLevel,
-      urgencyLevel: e.triageLevel === "ER" ? "STAT" : "ROUTINE",
-      studyDateFormatted: new Date(e.studyDate).toLocaleDateString("en-US", {
-        month: "short",
-        day: "numeric",
-        year: "numeric",
-      }),
-      isoDate: toLocalIsoDate(new Date(e.studyDate)),
-      examCompletedAtFormatted: e.examCompletedAt
-        ? new Date(e.examCompletedAt).toLocaleDateString("en-US", {
-            month: "short",
-            day: "numeric",
-            year: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-          })
-        : null,
-      reportSignedAtFormatted: e.report?.reportSignedAt
-        ? new Date(e.report.reportSignedAt).toLocaleDateString("en-US", {
-            month: "short",
-            day: "numeric",
-            year: "numeric",
-            hour: "2-digit",
-            minute: "2-digit",
-          })
-        : null,
-      dwellMinutes,
-      dwellHours,
-      tatMinutes,
-      tatHours,
-      targetTatMinutes: targetTat,
-      targetTatHours,
-      isBreached,
-      isCarryOver,
-      isFinalized,
-      statusCode: e.statusCode,
-      notes: e.notes ?? "",
-    };
+function formatDateTime(d: Date): string {
+  return d.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
   });
+}
 
-  const byStatus =
-    options.statusType === "backlog"
-      ? items.filter((item) => !item.isFinalized)
-      : options.statusType === "finalized"
-        ? items.filter((item) => item.isFinalized)
-        : items;
-  // The summary (and its age counts) ignores this filter, so every option keeps showing its count.
-  const ageFilter = isBacklogAgeKey(options.backlogAge) ? options.backlogAge : null;
-  const visibleItems = ageFilter
-    ? byStatus.filter((item) => !item.isFinalized && item.dwellMinutes !== null && backlogAgeGroup(item.dwellMinutes) === ageFilter)
-    : byStatus;
+function toExamListItem(
+  e: ExamListRow,
+  targets: SlaTargets,
+  now: Date,
+  todayStart: Date,
+): FilteredExaminationItem {
+  const isFinalized = Boolean(e.report && e.report.reportSignedAt);
+  const targetTat = targets.get(slaKey(e.modalityCode, e.triageLevel)) ?? null;
 
-  const avgTatMinutes =
-    tatList.length > 0
-      ? Number((tatList.reduce((a, b) => a + b, 0) / tatList.length).toFixed(1))
-      : 0;
-  const avgTatHours = Number((avgTatMinutes / 60).toFixed(1));
+  let dwellMinutes: number | null = null;
+  let dwellHours: number | null = null;
+  let tatMinutes: number | null = null;
+  let tatHours: number | null = null;
+  let isBreached = false;
+  let isCarryOver = false;
+
+  if (isFinalized) {
+    tatMinutes = e.report?.tatExamToSignMinutes ?? null;
+    if (tatMinutes && tatMinutes > 0) {
+      tatHours = Number((tatMinutes / 60).toFixed(1));
+    }
+    isBreached = Boolean(e.report?.isSlaBreached);
+  } else {
+    isCarryOver = new Date(e.studyDate) < todayStart;
+    if (e.examCompletedAt) {
+      dwellMinutes = Number(
+        ((now.getTime() - new Date(e.examCompletedAt).getTime()) / MINUTE_MS).toFixed(1)
+      );
+      dwellHours = Number((dwellMinutes / 60).toFixed(1));
+      isBreached = Boolean(targetTat && dwellMinutes > targetTat);
+    }
+  }
 
   return {
-    items: visibleItems,
-    totalCount: visibleItems.length,
-    summary: {
-      totalCount: items.length,
-      totalFinalized,
-      totalBacklog,
-      avgTatMinutes,
-      avgTatHours,
-      totalBreached,
-      totalOverdue,
-      backlogAges,
-    },
+    examId: e.examId,
+    identifier: e.examinationIdentifier,
+    modalityCode: e.modalityCode,
+    triageLevel: e.triageLevel,
+    urgencyLevel: e.triageLevel === "ER" ? "STAT" : "ROUTINE",
+    studyDateFormatted: new Date(e.studyDate).toLocaleDateString("en-US", {
+      month: "short",
+      day: "numeric",
+      year: "numeric",
+    }),
+    isoDate: toLocalIsoDate(new Date(e.studyDate)),
+    examCompletedAtFormatted: e.examCompletedAt ? formatDateTime(new Date(e.examCompletedAt)) : null,
+    reportSignedAtFormatted: e.report?.reportSignedAt
+      ? formatDateTime(new Date(e.report.reportSignedAt))
+      : null,
+    dwellMinutes,
+    dwellHours,
+    tatMinutes,
+    tatHours,
+    targetTatMinutes: targetTat,
+    targetTatHours: targetTat !== null ? Number((targetTat / 60).toFixed(2)) : null,
+    isBreached,
+    isCarryOver,
+    isFinalized,
+    statusCode: e.statusCode,
+    notes: e.notes ?? "",
+  };
+}
+
+function clampPaging(options: ExaminationFilterOptions): { page: number; pageSize: number } {
+  const pageSize = Math.min(
+    EXAM_LIST_MAX_PAGE_SIZE,
+    Math.max(1, Math.floor(Number(options.pageSize) || EXAM_LIST_PAGE_SIZE)),
+  );
+  const requested = Math.floor(Number(options.page) || 1);
+  const page = Number.isSafeInteger(requested)
+    ? Math.min(EXAM_LIST_MAX_PAGE, Math.max(1, requested))
+    : 1;
+  return { page, pageSize };
+}
+
+export async function fetchFilteredExaminationsAction(
+  options: ExaminationFilterOptions
+): Promise<FilteredExaminationsResult> {
+  await requireUser();
+  const now = new Date();
+  const todayStart = new Date(now);
+  todayStart.setHours(0, 0, 0, 0);
+  const { page, pageSize } = clampPaging(options);
+
+  const base = buildExamListWhere(options, now);
+  const visibleWhere = buildVisibleWhere(base, options, now);
+
+  const slaConfigs = await prisma.slaConfiguration.findMany({
+    select: { modalityCode: true, triageLevel: true, targetTatMinutes: true },
+  });
+  const targets: SlaTargets = new Map(
+    slaConfigs.map((s) => [slaKey(s.modalityCode, s.triageLevel), s.targetTatMinutes]),
+  );
+
+  // The summary ignores the status tab and age group, so every option keeps showing its count.
+  const [summary, totalCount, rows] = await Promise.all([
+    summarizeExamList(base, targets, now),
+    prisma.examination.count({ where: visibleWhere }),
+    prisma.examination.findMany({
+      where: visibleWhere,
+      include: examListInclude,
+      orderBy: [{ studyDate: "desc" }, { examId: "asc" }],
+      skip: (page - 1) * pageSize,
+      take: pageSize,
+    }),
+  ]);
+
+  return {
+    items: rows.map((e) => toExamListItem(e, targets, now, todayStart)),
+    totalCount,
+    page,
+    pageSize,
+    summary,
   };
 }

@@ -18,6 +18,8 @@ import {
   ChevronDown,
   X,
   SlidersHorizontal,
+  ChevronLeft,
+  ChevronRight,
 } from "lucide-react";
 
 import { ExportCsvButton } from "@/components/staff/ExportCsvButton";
@@ -74,6 +76,15 @@ const ALL_CATEGORIES: TriageLevel[] = [
   TriageLevel.IN,
 ];
 
+/** Rows per page in the Examinations list. */
+const PAGE_SIZE = 50;
+
+/** Wait this long after typing stops before searching. */
+const SEARCH_DELAY_MS = 300;
+
+const pagerButtonClass =
+  "inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#DDE3F2] bg-white text-qc-blue shadow-sm transition-all hover:-translate-y-0.5 hover:bg-qc-blue/[0.04] focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-qc-blue/[0.12] disabled:pointer-events-none disabled:opacity-40";
+
 export function ExaminationsHub({
   queue,
   finalizedCount: initialFinalizedCount,
@@ -112,6 +123,19 @@ export function ExaminationsHub({
   const [searchTerm, setSearchTerm] =
     useState<string>("");
 
+  // Searches once typing pauses, not on every keystroke.
+  const [debouncedSearch, setDebouncedSearch] =
+    useState<string>("");
+
+  useEffect(() => {
+    const timer = setTimeout(
+      () => setDebouncedSearch(searchTerm.trim()),
+      SEARCH_DELAY_MS,
+    );
+
+    return () => clearTimeout(timer);
+  }, [searchTerm]);
+
   // CAL-18: show only exams that have waited this long since completion.
   const [backlogAge, setBacklogAge] =
     useState<BacklogAgeKey | "all">("all");
@@ -124,6 +148,34 @@ export function ExaminationsHub({
 
   const [isFilterOpen, setIsFilterOpen] =
     useState(false);
+
+  const filterKey = JSON.stringify([
+    statusTab,
+    datePreset,
+    startDate,
+    endDate,
+    selectedModalities,
+    selectedCategories,
+    debouncedSearch,
+    backlogAge,
+  ]);
+
+  const [pageState, setPageState] = useState({
+    key: filterKey,
+    page: 1,
+  });
+
+  if (pageState.key !== filterKey) {
+    setPageState({ key: filterKey, page: 1 });
+  }
+
+  const page =
+    pageState.key === filterKey ? pageState.page : 1;
+
+  const resultsRef = useRef<HTMLElement>(null);
+
+  // Only the newest request may update the list (fast paging or typing).
+  const latestRequestRef = useRef(0);
 
   const filterRef = useRef<HTMLDivElement>(null);
 
@@ -219,6 +271,8 @@ export function ExaminationsHub({
   ========================================================= */
 
   const loadExaminations = useCallback(() => {
+    const requestId = ++latestRequestRef.current;
+
     startTransition(async () => {
       try {
         const data = await fetchFilteredExaminationsAction({
@@ -238,9 +292,22 @@ export function ExaminationsHub({
           patientCategories: isAllCategoriesSelected
             ? ["ALL"]
             : selectedCategories,
-          searchTerm,
+          searchTerm: debouncedSearch,
           backlogAge,
+          page,
+          pageSize: PAGE_SIZE,
         });
+
+        if (requestId !== latestRequestRef.current) return;
+
+        // A sign-off can empty the last page: show the new last page instead.
+        if (data.items.length === 0 && data.totalCount > 0 && data.page > 1) {
+          setPageState({
+            key: filterKey,
+            page: Math.ceil(data.totalCount / data.pageSize),
+          });
+          return;
+        }
 
         setResult(data);
       } catch (error) {
@@ -259,8 +326,10 @@ export function ExaminationsHub({
     selectedModalities,
     isAllCategoriesSelected,
     selectedCategories,
-    searchTerm,
+    debouncedSearch,
     backlogAge,
+    page,
+    filterKey,
   ]);
 
   useEffect(() => {
@@ -276,6 +345,7 @@ export function ExaminationsHub({
     setSelectedModalities(ALL_MODALITIES);
     setSelectedCategories(ALL_CATEGORIES);
     setSearchTerm("");
+    setDebouncedSearch("");
     setBacklogAge("all");
     setStartDate(todayStr);
     setEndDate(todayStr);
@@ -287,6 +357,29 @@ export function ExaminationsHub({
   ========================================================= */
 
   const items = result?.items ?? [];
+
+  const matchingCount = result?.totalCount ?? items.length;
+  const pageCount = Math.max(
+    1,
+    Math.ceil(matchingCount / (result?.pageSize ?? PAGE_SIZE)),
+  );
+  const firstShown =
+    items.length > 0
+      ? ((result?.page ?? 1) - 1) * (result?.pageSize ?? PAGE_SIZE) + 1
+      : 0;
+  const lastShown = firstShown > 0 ? firstShown + items.length - 1 : 0;
+
+  const goToPage = (nextPage: number) => {
+    setPageState({ key: filterKey, page: nextPage });
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    resultsRef.current?.scrollIntoView({
+      behavior: prefersReducedMotion ? "auto" : "smooth",
+      block: "start",
+    });
+  };
 
   // Counts cover every status for the current filters, so the tab badges
   // always add up: All = Finalized + Backlog.
@@ -1023,7 +1116,7 @@ export function ExaminationsHub({
 
             <div className="mt-3 flex items-baseline gap-1.5">
               <span className="text-2xl font-extrabold tracking-tight text-qc-navy">
-                {items.length}
+                {matchingCount}
               </span>
 
               <span className="text-[13px] font-semibold text-muted-foreground">
@@ -1119,7 +1212,8 @@ export function ExaminationsHub({
       ===================================================== */}
 
       <section
-        className={`overflow-hidden rounded-[28px] border border-[#DDE3F2] bg-white shadow-[0_4px_18px_rgba(0,53,122,0.05)] transition-opacity duration-200 ${
+        ref={resultsRef}
+        className={`scroll-mt-4 overflow-hidden rounded-[28px] border border-[#DDE3F2] bg-white shadow-[0_4px_18px_rgba(0,53,122,0.05)] transition-opacity duration-200 ${
           isPending ? "opacity-60" : "opacity-100"
         }`}
       >
@@ -1572,11 +1666,46 @@ export function ExaminationsHub({
 
         <div className="flex flex-col gap-2 border-t border-[#E8EBF2] bg-[#FBFCFE] px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
           <span className="text-xs font-semibold text-muted-foreground">
-            {items.length}{" "}
-            {items.length === 1 ? "record" : "records"} shown
+            {matchingCount === 0
+              ? "0 records"
+              : `${firstShown}–${lastShown} of ${matchingCount} ${matchingCount === 1 ? "record" : "records"}`}
           </span>
 
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-4">
+            {pageCount > 1 && (
+              <nav
+                aria-label="Examination pages"
+                className="flex items-center gap-2"
+              >
+                <button
+                  type="button"
+                  onClick={() => goToPage(page - 1)}
+                  disabled={page <= 1}
+                  aria-label="Previous page"
+                  className={pagerButtonClass}
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+
+                <span
+                  aria-live="polite"
+                  className="min-w-[92px] text-center text-xs font-extrabold text-qc-navy"
+                >
+                  Page {page} of {pageCount}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={() => goToPage(page + 1)}
+                  disabled={page >= pageCount}
+                  aria-label="Next page"
+                  className={pagerButtonClass}
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </nav>
+            )}
+
             {slaAlerts.length > 0 && (
               <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-qc-red">
                 <span className="h-1.5 w-1.5 rounded-full bg-qc-red" />
