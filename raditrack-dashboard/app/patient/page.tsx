@@ -6,8 +6,9 @@ import { HospitalHeader } from "@/components/navigation/HospitalHeader";
 import ModalityPieChart from "@/components/charts/ModalityPieChart";
 import AutoRefresh from "@/components/dashboard/AutoRefresh";
 
-export const dynamic = "force-dynamic";
-export const revalidate = 60;
+// Public wall display: one shared render every 10 s for every screen,
+// instead of a database query per screen per refresh.
+export const revalidate = 10;
 
 const tableColumns =
   "grid-cols-[minmax(120px,2.5fr)_repeat(6,minmax(32px,1fr))]";

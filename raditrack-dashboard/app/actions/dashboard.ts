@@ -14,6 +14,23 @@ import { resolveKpiRange, type KpiPreset } from "@/lib/kpi-range";
 import { countBacklogAges, type BacklogAgeCounts } from "@/lib/backlog-age";
 import type { ModalityTatOverviewItem, ModalityTatStats } from "./analytics";
 
+interface SignedReportStatsRow {
+  signedCount: number;
+  breachCount: number;
+  tatCount: number;
+  tatAvg: number | null;
+  tatMedian: number | null;
+}
+
+/**
+ * Matches calculatedMedian(): the middle value as-is for an odd count,
+ * the mean of the two middle values rounded to 2 decimals for an even count.
+ */
+function toDisplayMedian(median: number | null, count: number): number {
+  if (count === 0 || median === null) return 0;
+  return count % 2 !== 0 ? median : Number(median.toFixed(2));
+}
+
 // 3. QUERY: Dashboard Aggregations
 export async function getDashboardData() {
   await requireUser();
@@ -21,11 +38,24 @@ export async function getDashboardData() {
   const todayStart = new Date();
   todayStart.setHours(0, 0, 0, 0);
 
-  const [allExams, allReports, pendingReadingExams] = await Promise.all([
-    prisma.examination.findMany({ include: { report: true, modality: true } }),
-    prisma.radiologyReport.findMany({
-      where: { reportSignedAt: { not: null } },
+  // Aggregate in the database instead of loading every exam and report:
+  // the dashboard polls this every few seconds, so its cost must not grow with history.
+  const [volumeGroups, reportStatsRows, pendingReadingExams] = await Promise.all([
+    prisma.examination.groupBy({
+      by: ["modalityCode"],
+      _count: { _all: true },
     }),
+    prisma.$queryRaw<SignedReportStatsRow[]>`
+      SELECT
+        count(*)::int AS "signedCount",
+        count(*) FILTER (WHERE is_sla_breached)::int AS "breachCount",
+        count(*) FILTER (WHERE tat_exam_to_sign_minutes > 0)::int AS "tatCount",
+        avg(tat_exam_to_sign_minutes) FILTER (WHERE tat_exam_to_sign_minutes > 0)::float8 AS "tatAvg",
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY tat_exam_to_sign_minutes)
+          FILTER (WHERE tat_exam_to_sign_minutes > 0) AS "tatMedian"
+      FROM radiology_reports
+      WHERE report_signed_at IS NOT NULL
+    `,
     prisma.examination.findMany({
       where: {
         examCompletedAt: { not: null },
@@ -45,25 +75,16 @@ export async function getDashboardData() {
     }),
   ]);
 
-  const tatValues = allReports
-    .map((r) => r.tatExamToSignMinutes || 0)
-    .filter((v) => v > 0);
+  const reportStats = reportStatsRows[0];
+  const signedCount = reportStats?.signedCount ?? 0;
+  const slaBreaches = reportStats?.breachCount ?? 0;
+  const tatCount = reportStats?.tatCount ?? 0;
   const avgTat =
-    tatValues.length > 0
-      ? Number(
-          (tatValues.reduce((a, b) => a + b, 0) / tatValues.length).toFixed(1),
-        )
-      : 0;
-  const medianTat = await calculatedMedian(tatValues);
-  const slaBreaches = allReports.filter((r) => r.isSlaBreached).length;
+    tatCount > 0 ? Number((reportStats?.tatAvg ?? 0).toFixed(1)) : 0;
+  const medianTat = toDisplayMedian(reportStats?.tatMedian ?? null, tatCount);
   const pctOnTime =
-    allReports.length > 0
-      ? Number(
-          (
-            ((allReports.length - slaBreaches) / allReports.length) *
-            100
-          ).toFixed(1),
-        )
+    signedCount > 0
+      ? Number((((signedCount - slaBreaches) / signedCount) * 100).toFixed(1))
       : 100;
 
   const volumeByModality: Record<string, number> = {
@@ -73,9 +94,11 @@ export async function getDashboardData() {
     MRI: 0,
     MAMMO: 0,
   };
-  allExams.forEach((e) => {
-    if (volumeByModality[e.modalityCode] !== undefined) {
-      volumeByModality[e.modalityCode]++;
+  let totalVolume = 0;
+  volumeGroups.forEach((g) => {
+    totalVolume += g._count._all;
+    if (volumeByModality[g.modalityCode] !== undefined) {
+      volumeByModality[g.modalityCode] = g._count._all;
     }
   });
 
@@ -93,8 +116,8 @@ export async function getDashboardData() {
   });
 
   return {
-    totalVolume: allExams.length,
-    finalizedCount: allReports.length,
+    totalVolume,
+    finalizedCount: signedCount,
     pendingReadingCount: pendingReadingExams.length,
     backlogAges: countBacklogAges(pendingReadingExams.map((e) => e.examCompletedAt!), new Date()),
     avgTatMinutes: avgTat,
@@ -132,16 +155,6 @@ export async function getDashboardData() {
         notes: e.notes ?? "",
       };
     }),
-    allExamsSummary: allExams.map((e) => ({
-      examId: e.examId,
-      modalityCode: e.modalityCode,
-      triageLevel: e.triageLevel,
-      studyDate: e.studyDate.toISOString(),
-      statusCode: e.statusCode,
-      tatMinutes: e.report?.tatExamToSignMinutes ?? null,
-      isSlaBreached: Boolean(e.report?.isSlaBreached),
-      isFinalized: Boolean(e.report?.reportSignedAt),
-    })),
   };
 }
 
