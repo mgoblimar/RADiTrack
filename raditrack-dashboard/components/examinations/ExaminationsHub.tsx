@@ -32,6 +32,7 @@ import {
   fetchFilteredExaminationsAction,
   signOffReportAction,
   type FilteredExaminationsResult,
+  type SlaStatusFilter,
 } from "@/app/actions";
 
 import { notifyDatabaseChanged } from "@/lib/broadcast";
@@ -74,6 +75,16 @@ const ALL_CATEGORIES: TriageLevel[] = [
   TriageLevel.OPD,
   TriageLevel.ER,
   TriageLevel.IN,
+];
+
+const SLA_STATUS_OPTIONS: {
+  key: SlaStatusFilter;
+  label: string;
+  description: string;
+}[] = [
+  { key: "all", label: "Any SLA status", description: "No SLA filter" },
+  { key: "breached", label: "Signed late (breached)", description: "Signed reports whose turnaround exceeded the SLA target" },
+  { key: "overdue", label: "Past SLA, still unsigned", description: "Exams still waiting for a report and already past the SLA target" },
 ];
 
 /** Rows per page in the Examinations list. */
@@ -140,6 +151,9 @@ export function ExaminationsHub({
   const [backlogAge, setBacklogAge] =
     useState<BacklogAgeKey | "all">("all");
 
+  const [slaStatus, setSlaStatus] =
+    useState<SlaStatusFilter>("all");
+
   const [result, setResult] =
     useState<FilteredExaminationsResult | null>(null);
 
@@ -158,6 +172,7 @@ export function ExaminationsHub({
     selectedCategories,
     debouncedSearch,
     backlogAge,
+    slaStatus,
   ]);
 
   const [pageState, setPageState] = useState({
@@ -294,6 +309,7 @@ export function ExaminationsHub({
             : selectedCategories,
           searchTerm: debouncedSearch,
           backlogAge,
+          slaStatus,
           page,
           pageSize: PAGE_SIZE,
         });
@@ -328,6 +344,7 @@ export function ExaminationsHub({
     selectedCategories,
     debouncedSearch,
     backlogAge,
+    slaStatus,
     page,
     filterKey,
   ]);
@@ -347,6 +364,7 @@ export function ExaminationsHub({
     setSearchTerm("");
     setDebouncedSearch("");
     setBacklogAge("all");
+    setSlaStatus("all");
     setStartDate(todayStr);
     setEndDate(todayStr);
     setIsFilterOpen(false);
@@ -394,15 +412,46 @@ export function ExaminationsHub({
   };
 
   // Red badge for the open tab: overdue waiting exams and/or breached reports.
-  const slaAlerts = [
-    statusTab !== "finalized" && summary.totalOverdue > 0
-      ? `${summary.totalOverdue} past SLA, still unsigned`
-      : null,
+  // Each part is a shortcut into the SLA filter.
+  const slaAlerts: { key: Exclude<SlaStatusFilter, "all">; text: string }[] = [
+    ...(statusTab !== "finalized" && summary.totalOverdue > 0
+      ? [{ key: "overdue" as const, text: `${summary.totalOverdue} past SLA, still unsigned` }]
+      : []),
+    ...(statusTab !== "backlog" && summary.totalBreached > 0
+      ? [{ key: "breached" as const, text: `${summary.totalBreached} signed late (SLA breached)` }]
+      : []),
+  ];
 
-    statusTab !== "backlog" && summary.totalBreached > 0
-      ? `${summary.totalBreached} signed late (SLA breached)`
-      : null,
-  ].filter((text): text is string => text !== null);
+  // Picking an SLA status moves to a tab where it can match:
+  // breached exams are signed, overdue exams are not.
+  const chooseSlaStatus = (next: SlaStatusFilter) => {
+    setSlaStatus(next);
+    if (next === "breached" && statusTab === "backlog") setStatusTab("finalized");
+    if (next === "breached") setBacklogAge("all");
+    if (next === "overdue" && statusTab === "finalized") setStatusTab("backlog");
+  };
+
+  const changeStatusTab = (next: StatusTab) => {
+    setStatusTab(next);
+    if (next === "backlog" && slaStatus === "breached") setSlaStatus("all");
+    if (next === "finalized" && slaStatus === "overdue") setSlaStatus("all");
+  };
+
+  const renderSlaAlertButtons = () =>
+    slaAlerts.map((alert, index) => (
+      <span key={alert.key} className="inline-flex items-center gap-1">
+        {index > 0 && <span aria-hidden="true">·</span>}
+        <button
+          type="button"
+          onClick={() => chooseSlaStatus(slaStatus === alert.key ? "all" : alert.key)}
+          aria-pressed={slaStatus === alert.key}
+          title={slaStatus === alert.key ? "Show every exam again" : "Show only these exams"}
+          className="rounded underline decoration-dotted underline-offset-2 hover:text-qc-navy focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-qc-red"
+        >
+          {alert.text}
+        </button>
+      </span>
+    ));
 
   /* =========================================================
      Display helpers
@@ -435,6 +484,7 @@ export function ExaminationsHub({
   const isCategoryFiltered = !isAllCategoriesSelected;
   const isSearchFiltered = searchTerm.trim() !== "";
   const isAgeFiltered = backlogAge !== "all";
+  const isSlaFiltered = slaStatus !== "all";
   const ageCounts = result?.summary.backlogAges;
 
   const hasActiveFilters =
@@ -442,14 +492,16 @@ export function ExaminationsHub({
     isModalityFiltered ||
     isCategoryFiltered ||
     isSearchFiltered ||
-    isAgeFiltered;
+    isAgeFiltered ||
+    isSlaFiltered;
 
   const activeFilterCount =
     (isDateFiltered ? 1 : 0) +
     (isModalityFiltered ? 1 : 0) +
     (isCategoryFiltered ? 1 : 0) +
     (isSearchFiltered ? 1 : 0) +
-    (isAgeFiltered ? 1 : 0);
+    (isAgeFiltered ? 1 : 0) +
+    (isSlaFiltered ? 1 : 0);
 
   const datePresets: {
     id: DatePreset;
@@ -507,7 +559,7 @@ export function ExaminationsHub({
                   {/* Backlog */}
                   <button
                     type="button"
-                    onClick={() => setStatusTab("backlog")}
+                    onClick={() => changeStatusTab("backlog")}
                     className={`group flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl px-2 py-2.5 text-xs font-extrabold transition-all duration-200 sm:min-w-[118px] sm:flex-none sm:gap-2 sm:px-3.5 ${
                       statusTab === "backlog"
                         ? "bg-qc-navy text-white shadow-[0_5px_14px_rgba(5,14,64,0.14)]"
@@ -538,7 +590,7 @@ export function ExaminationsHub({
                   {/* Finalized */}
                   <button
                     type="button"
-                    onClick={() => setStatusTab("finalized")}
+                    onClick={() => changeStatusTab("finalized")}
                     className={`group flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl px-2 py-2.5 text-xs font-extrabold transition-all duration-200 sm:min-w-[118px] sm:flex-none sm:gap-2 sm:px-3.5 ${
                       statusTab === "finalized"
                         ? "bg-qc-navy text-white shadow-[0_5px_14px_rgba(5,14,64,0.14)]"
@@ -569,7 +621,7 @@ export function ExaminationsHub({
                   {/* All */}
                   <button
                     type="button"
-                    onClick={() => setStatusTab("all")}
+                    onClick={() => changeStatusTab("all")}
                     className={`group flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl px-2 py-2.5 text-xs font-extrabold transition-all duration-200 sm:min-w-[118px] sm:flex-none sm:gap-2 sm:px-3.5 ${
                       statusTab === "all"
                         ? "bg-qc-navy text-white shadow-[0_5px_14px_rgba(5,14,64,0.14)]"
@@ -888,7 +940,11 @@ export function ExaminationsHub({
                                   type="button"
                                   title={group.description}
                                   aria-pressed={isSelected}
-                                  onClick={() => setBacklogAge(group.key)}
+                                  onClick={() => {
+                                    setBacklogAge(group.key);
+                                    // Waiting exams are unsigned, so they are never "signed late".
+                                    if (group.key !== "all" && slaStatus === "breached") setSlaStatus("all");
+                                  }}
                                   className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left text-xs font-bold transition-all ${
                                     isSelected
                                       ? "border-qc-blue/30 bg-qc-blue/10 text-qc-blue"
@@ -905,7 +961,49 @@ export function ExaminationsHub({
                           </div>
                         </div>
 
-                        {/* 5. Custom dates */}
+                        {/* 5. SLA status */}
+                        <div className="border-t border-[#EAEFF8] pt-3.5">
+                          <div className="mb-1">
+                            <span className="text-xs font-extrabold uppercase tracking-[0.12em] text-muted-foreground">
+                              SLA status
+                            </span>
+                          </div>
+                          <p className="mb-2 text-xs text-muted-foreground">
+                            Exams that missed their turnaround target.
+                          </p>
+                          <div className="grid grid-cols-1 gap-1.5">
+                            {SLA_STATUS_OPTIONS.map((option) => {
+                              const isSelected = slaStatus === option.key;
+                              const count =
+                                option.key === "breached"
+                                  ? summary.totalBreached
+                                  : option.key === "overdue"
+                                    ? summary.totalOverdue
+                                    : undefined;
+                              return (
+                                <button
+                                  key={option.key}
+                                  type="button"
+                                  title={option.description}
+                                  aria-pressed={isSelected}
+                                  onClick={() => chooseSlaStatus(option.key)}
+                                  className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left text-xs font-bold transition-all ${
+                                    isSelected
+                                      ? "border-qc-red/30 bg-red-50 text-qc-red"
+                                      : "border-border/80 bg-[#FAFBFD] text-slate-600 hover:border-qc-red/15 hover:bg-red-50/40"
+                                  }`}
+                                >
+                                  <span>{option.label}</span>
+                                  {count !== undefined && (
+                                    <span className={`font-extrabold ${count > 0 ? "text-qc-red" : "text-muted-foreground"}`}>{count}</span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* 6. Custom dates */}
                         {datePreset === "custom" && (
                           <div className="grid grid-cols-2 gap-2 border-t border-[#EAEFF8] pt-3.5">
                             <label className="space-y-1.5">
@@ -977,6 +1075,24 @@ export function ExaminationsHub({
                 <span className="text-xs font-extrabold uppercase tracking-[0.13em] text-muted-foreground">
                   Active
                 </span>
+
+                {isSlaFiltered && (
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-red-100 bg-red-50 px-2.5 py-1 text-xs font-bold text-qc-red">
+                    <span>
+                      {SLA_STATUS_OPTIONS.find((option) => option.key === slaStatus)?.label}
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={() => setSlaStatus("all")}
+                      className="hover:text-qc-navy"
+                      title="Clear SLA filter"
+                      aria-label="Clear SLA filter"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                )}
 
                 {isAgeFiltered && (
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-qc-orange/20 bg-orange-50 px-2.5 py-1 text-xs font-bold text-qc-orange">
@@ -1243,9 +1359,14 @@ export function ExaminationsHub({
               </span>
             )}
 
-            {!isPending && slaAlerts.length > 0 && (
-              <span className="inline-flex w-fit items-center rounded-full border border-red-100 bg-red-50 px-3 py-1.5 text-xs font-extrabold text-qc-red">
-                {slaAlerts.join(" · ")}
+            {slaAlerts.length > 0 && (
+              <span
+                aria-busy={isPending}
+                className={`inline-flex w-fit flex-wrap items-center gap-1 rounded-full border border-red-100 bg-red-50 px-3 py-1.5 text-xs font-extrabold text-qc-red transition-opacity ${
+                  isPending ? "opacity-60" : "opacity-100"
+                }`}
+              >
+                {renderSlaAlertButtons()}
               </span>
             )}
           </div>
@@ -1709,7 +1830,7 @@ export function ExaminationsHub({
             {slaAlerts.length > 0 && (
               <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-qc-red">
                 <span className="h-1.5 w-1.5 rounded-full bg-qc-red" />
-                {slaAlerts.join(" · ")}
+                {renderSlaAlertButtons()}
               </span>
             )}
           </div>

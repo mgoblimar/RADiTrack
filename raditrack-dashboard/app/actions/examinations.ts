@@ -350,6 +350,8 @@ export async function deleteExaminationAction(formData: FormData): Promise<ExamA
 // 10. ACTION: Advanced Filtered Examinations Query (Examinations Hub)
 // Supports filtering exact exams by Status, Date Presets, Custom Range, Modality, etc.
 // ============================================================================
+export type SlaStatusFilter = "all" | "breached" | "overdue";
+
 export interface ExaminationFilterOptions {
   statusType?: "all" | "backlog" | "finalized";
   datePreset?: "all" | "today" | "week" | "month" | "year" | "custom";
@@ -364,6 +366,8 @@ export interface ExaminationFilterOptions {
   searchTerm?: string;
   /** CAL-18: only exams still waiting for a report, that have waited this long since completion. */
   backlogAge?: BacklogAgeKey | "all";
+  /** Only exams that missed their SLA: signed late (breached) or still unsigned past the target (overdue). */
+  slaStatus?: SlaStatusFilter;
   /** 1-based page of the visible rows. */
   page?: number;
   /** Rows per page (default 50, capped at 200). */
@@ -556,10 +560,40 @@ function backlogAgeCompletedWindow(key: BacklogAgeKey, now: Date): Prisma.DateTi
 }
 
 /** Rows for the status tab and age group, on top of the shared filters. */
+const BREACHED: Prisma.ExaminationWhereInput = {
+  report: { is: { reportSignedAt: { not: null }, isSlaBreached: true } },
+};
+
+// A row's waiting time is rounded to 0.1 minute before it is compared with the target,
+// so an exam counts as overdue once it has waited the target plus 0.05 minute (3 s).
+const OVERDUE_ROUNDING_MS = 3_000;
+
+interface SlaTargetRow {
+  modalityCode: string;
+  triageLevel: string;
+  targetTatMinutes: number;
+}
+
+/** Unsigned exams already waiting longer than their own modality and patient-category target. */
+function overdueWhere(slaRows: SlaTargetRow[], now: Date): Prisma.ExaminationWhereInput {
+  const pastTarget = slaRows
+    .filter((row) => row.targetTatMinutes > 0)
+    .map((row) => ({
+      modalityCode: row.modalityCode,
+      triageLevel: row.triageLevel,
+      examCompletedAt: {
+        lte: new Date(now.getTime() - row.targetTatMinutes * MINUTE_MS - OVERDUE_ROUNDING_MS),
+      },
+    }));
+  // No targets configured: nothing can be overdue (an empty OR matches no rows).
+  return { AND: [UNSIGNED, { OR: pastTarget }] };
+}
+
 function buildVisibleWhere(
   base: Prisma.ExaminationWhereInput,
   options: ExaminationFilterOptions,
   now: Date,
+  slaRows: SlaTargetRow[],
 ): Prisma.ExaminationWhereInput {
   const and: Prisma.ExaminationWhereInput[] = [base];
   if (options.statusType === "backlog") and.push(UNSIGNED);
@@ -570,6 +604,9 @@ function buildVisibleWhere(
       examCompletedAt: backlogAgeCompletedWindow(options.backlogAge, now),
     });
   }
+
+  if (options.slaStatus === "breached") and.push(BREACHED);
+  if (options.slaStatus === "overdue") and.push(overdueWhere(slaRows, now));
   return { AND: and };
 }
 
@@ -721,17 +758,17 @@ export async function fetchFilteredExaminationsAction(
   todayStart.setHours(0, 0, 0, 0);
   const { page, pageSize } = clampPaging(options);
 
-  const base = buildExamListWhere(options, now);
-  const visibleWhere = buildVisibleWhere(base, options, now);
-
-  const slaConfigs = await prisma.slaConfiguration.findMany({
+  const slaConfigs: SlaTargetRow[] = await prisma.slaConfiguration.findMany({
     select: { modalityCode: true, triageLevel: true, targetTatMinutes: true },
   });
+
+  const base = buildExamListWhere(options, now);
+  const visibleWhere = buildVisibleWhere(base, options, now, slaConfigs);
   const targets: SlaTargets = new Map(
     slaConfigs.map((s) => [slaKey(s.modalityCode, s.triageLevel), s.targetTatMinutes]),
   );
 
-  // The summary ignores the status tab and age group, so every option keeps showing its count.
+  // The summary ignores the status tab, age group and SLA filter, so every option keeps showing its count.
   const [summary, totalCount, rows] = await Promise.all([
     summarizeExamList(base, targets, now),
     prisma.examination.count({ where: visibleWhere }),

@@ -31,6 +31,7 @@ export {
   type ExaminationFilterOptions,
   type FilteredExaminationItem,
   type FilteredExaminationsResult,
+  type SlaStatusFilter,
 } from "./actions/examinations";
 
 // 3. Executive Dashboard & KPIs
